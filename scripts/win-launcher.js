@@ -29,10 +29,12 @@ const {
   detectNativeWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
+  expandWorkBuddyProcessNames,
   filterVerifiedNodeProcesses,
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallRoot,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -103,8 +105,9 @@ const HTTP_GET_TIMEOUT_MS = 8000;
 const INJECT_MAX_ATTEMPTS = 6;
 const INJECT_RETRY_DELAY_MS = 1000;
 // 每个 profile 只查询自己的主程序镜像；其他 CodeBuddy/WorkBuddy profile 不参与退出判定。
-const PROFILE_BINARY_NAME_LIST = PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
-  PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']);
+// WorkBuddy/CodeBuddy 5.12+ 版本化布局同时包含安装根目录启动桩与 versions/<ver>/<name>-app.exe。
+const PROFILE_BINARY_NAME_LIST = expandWorkBuddyProcessNames(PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
+  PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe']));
 const PROFILE_PROCESS_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
 const PROFILE_BINARY_NAMES = new Set(PROFILE_BINARY_NAME_LIST.map((name) => String(name).toLowerCase()));
 
@@ -626,7 +629,7 @@ function findWorkBuddy() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    if (runningBin && !sameWindowsPath(runningBin, envBin) && !sameWindowsInstallRoot(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，请先手动退出后重试');
     }
     return (wbBinaryCache = envBin);

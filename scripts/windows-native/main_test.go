@@ -28,6 +28,34 @@ func TestStartupFailureMessagesPreserveFailureCategory(t *testing.T) {
 	}
 }
 
+func TestVersionedWorkBuddyAliasesAndPaths(t *testing.T) {
+	aliases := workBuddyVersionedAppAliases([]string{"WorkBuddyAI.exe"})
+	if len(aliases) != 1 || aliases[0] != "WorkBuddyAI-app.exe" {
+		t.Fatalf("unexpected versioned aliases: %v", aliases)
+	}
+	if got := workBuddyVersionedAppAliases([]string{"WorkBuddyAI-app.exe"}); len(got) != 0 {
+		t.Fatalf("versioned names must not derive a second -app alias: %v", got)
+	}
+	root := `C:\Program Files (x86)\WorkBuddyAI`
+	for _, test := range []struct {
+		path string
+		want bool
+	}{
+		{root + `\versions\5.13.4\WorkBuddyAI-app.exe`, true},
+		{root + `\WorkBuddyAI-app.exe`, false},
+		{root + `\versions\WorkBuddyAI-app.exe`, false},
+		{root + `\versions\5.13.4\nested\WorkBuddyAI-app.exe`, false},
+		{`D:\Other\WorkBuddyAI\versions\5.13.4\WorkBuddyAI-app.exe`, false},
+	} {
+		if got := isVersionedWorkBuddyAppPath(test.path, root); got != test.want {
+			t.Errorf("path %s: got %v, want %v", test.path, got, test.want)
+		}
+	}
+	if !isVersionedWorkBuddyAppPath(`D:\Portable\WorkBuddyAI\versions\5.13.4\WorkBuddyAI-app.exe`, "") {
+		t.Fatal("empty install root must accept a single versions/<version>/ directory")
+	}
+}
+
 func TestProcessNameDiffersRequiresPositiveMismatch(t *testing.T) {
 	for _, test := range []struct {
 		name string

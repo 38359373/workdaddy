@@ -734,6 +734,51 @@ func queryProcessPath(pid uint32) string {
 	return syscall.UTF16ToString(buffer[:size])
 }
 
+// workBuddyVersionedAppAliases derives the WorkBuddy 5.12+ versioned Electron
+// binary names for the configured process names: WorkBuddyAI.exe becomes
+// WorkBuddyAI-app.exe (the install-root executable is only a launcher stub).
+func workBuddyVersionedAppAliases(names []string) []string {
+	aliases := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		ext := filepath.Ext(name)
+		if ext == "" {
+			continue
+		}
+		stem := strings.TrimSuffix(name, ext)
+		if stem == "" || strings.HasSuffix(strings.ToLower(stem), "-app") {
+			continue
+		}
+		alias := stem + "-app.exe"
+		if !strings.EqualFold(alias, name) {
+			aliases = append(aliases, alias)
+		}
+	}
+	return aliases
+}
+
+// isVersionedWorkBuddyAppPath reports whether recordPath is the real Electron
+// binary of a versioned install: <installRoot>\versions\<version>\<stem>-app.exe.
+// An empty installRoot accepts any single versions/<version>/ directory.
+func isVersionedWorkBuddyAppPath(recordPath, installRoot string) bool {
+	if recordPath == "" {
+		return false
+	}
+	appDir := filepath.Dir(recordPath)
+	versionsDir := filepath.Dir(appDir)
+	if !strings.EqualFold(filepath.Base(versionsDir), "versions") {
+		return false
+	}
+	if installRoot != "" && !samePath(filepath.Dir(versionsDir), installRoot) {
+		return false
+	}
+	version := filepath.Base(appDir)
+	if version == "" || version == "." || version == ".." {
+		return false
+	}
+	return samePath(appDir, filepath.Join(filepath.Dir(versionsDir), "versions", version))
+}
+
 func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget) ([]processRecord, error) {
 	records, err := enumerateProcesses()
 	if err != nil {
@@ -742,6 +787,11 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	expectedNames := []string{workBuddyImage(profile)}
 	if len(target.ProcessNames) > 0 {
 		expectedNames = target.ProcessNames
+	}
+	versionedAliases := workBuddyVersionedAppAliases(expectedNames)
+	installRoot := ""
+	if target.Binary != "" {
+		installRoot = filepath.Dir(target.Binary)
 	}
 	matched := make([]processRecord, 0)
 	for _, record := range records {
@@ -758,6 +808,19 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
 		if nameMatches && pathMatches && identityMatches {
 			matched = append(matched, record)
+			continue
+		}
+		// WorkBuddy 5.12+ versioned layout: the root executable only hands off
+		// to versions\<version>\<stem>-app.exe, which is the process that must
+		// be detected and terminated for a CDP-enabled restart.
+		if record.Path == "" || !strings.EqualFold(filepath.Base(record.Path), record.Name) {
+			continue
+		}
+		for _, alias := range versionedAliases {
+			if strings.EqualFold(record.Name, alias) && identityMatches && isVersionedWorkBuddyAppPath(record.Path, installRoot) {
+				matched = append(matched, record)
+				break
+			}
 		}
 	}
 	return matched, nil

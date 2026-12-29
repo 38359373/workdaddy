@@ -32,6 +32,19 @@ GitHub Releases，并让 Windows / macOS / Linux 三端同版本一起发布。
   并**优先于**旧布局候选；旧布局（5.12 之前）仍保留原候选兜底，不影响老安装。
 - **影响面**：只改候选顺序，不改解密逻辑，不改任何数据结构。
 
+### 1.2.25 补充：版本化布局的进程识别
+
+账号取钥修复之后，WorkBuddy 5.12+ 的版本化布局还暴露出另一类问题：官方自动更新后
+客户端会以无调试端口的方式重启，而进程识别只认安装根目录的 `WorkBuddyAI.exe` /
+`WorkBuddy.exe`，认不出 `versions/<版本>/<名称>-app.exe` 真实进程，于是启动器误判
+客户端未运行、拉起的新进程被单实例锁接管退出，最终等待调试端口超时（错误码 3）。
+
+- **修复**：`scripts/windows-process-boundary.js` 增加 `-app.exe` 别名与
+  `versions/<版本>/<名称>-app.exe` 单层目录校验（仍限定在同一安装根目录内，fail-closed）；
+  `scripts/daemon.js`、`scripts/win-launcher.js` 与 `scripts/windows-native/main.go`
+  同步识别版本化进程，并在比较安装位置时使用安装根而非可执行文件所在目录。
+- **影响面**：只扩大「已确认属于当前安装」的进程识别范围，不放松路径与安装根校验。
+
 ## 二、新增功能
 
 ### 1. 一键成长计划
@@ -185,5 +198,5 @@ node tools/verify-governance.js    # 8 项治理红线
 Release 资产可用正文里的 SHA-256 校验：
 
 ```bash
-sha256sum WorkDaddy-Portable-1.2.24.zip
+sha256sum WorkDaddy-Portable-1.2.25.zip
 ```

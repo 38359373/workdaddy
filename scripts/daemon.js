@@ -51,10 +51,12 @@ const {
   detectWindowsPrivilege,
   detectNativeWindowsPrivilege,
   buildNativeProcessQuery,
+  expandWorkBuddyProcessNames,
   filterVerifiedWindowsProcesses,
   filterVerifiedNodeProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallRoot,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
@@ -309,8 +311,11 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         取钥候选优先扫描 versions/<ver>/WorkBuddy-app.exe 真实 Electron 二进制，旧布局保留原候选兜底。
 // 1.2.24：USCZJJ 二开公开版。版本号以官方 tag 口径为准（官方最后公开 tag 1.2.23 的下一版），
 //         更新源从自建更新中心切换为 GitHub Releases（USCZJJ/WorkDaddy），Release 正文提供 SHA-256。
-const DAEMON_VERSION = '1.2.24';
-const DAEMON_BUILD_ID = 'release-1.2.24-uscjj';
+// 1.2.25：适配 WorkBuddy 5.12+ 版本化安装布局的进程识别——同时识别安装根目录的启动桩与
+//         versions/<ver>/<name>-app.exe 真实 Electron 进程，修复官方更新重启后调试端口丢失
+//         无法检测/重启客户端、以及启动器等待调试端口超时（错误码 3）的问题。
+const DAEMON_VERSION = '1.2.25';
+const DAEMON_BUILD_ID = 'release-1.2.25-uscjj';
 const DAEMON_IS_FORK = true;
 const DAEMON_BASE_WORKDADDY_VERSION = '1.2.23';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
@@ -2954,10 +2959,10 @@ const WORKBUDDY_APP_NAME = IS_WIN
 // Windows：解析 WorkBuddy 可执行文件真实路径（安装盘可自定义，必须动态查）
 // 优先级：WBSWITCH_WORKBUDDY_BIN > 运行进程 Path > 注册表卸载项 > 常见路径
 let wbBinaryCache = null;
-const PROFILE_BINARY_NAMES = new Set((
+const PROFILE_BINARY_NAMES = new Set(expandWorkBuddyProcessNames(
   PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
     PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe'])
-).map((name) => String(name).toLowerCase()));
+));
 
 function queryWindowsWorkBuddyProcesses() {
   const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
@@ -3001,14 +3006,14 @@ function resolveWorkBuddyBinary() {
     throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
   }
   if (envBin) {
-    if (runningBin && !sameWindowsPath(runningBin, envBin)) {
+    if (runningBin && !sameWindowsPath(runningBin, envBin) && !sameWindowsInstallRoot(runningBin, envBin)) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
     return (wbBinaryCache = envBin);
   }
   if (configuredBin) {
     const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
+      sameWindowsInstallRoot(runningBin, configuredBin);
     if (runningBin && !sameConfiguredInstall) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }

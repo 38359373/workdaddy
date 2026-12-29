@@ -69,6 +69,36 @@ test('profile process selection rejects multiple roots and ignores other CodeBud
   );
 });
 
+test('versioned WorkBuddy layout processes are verified only inside the same install root', () => {
+  const root = 'C:\\Program Files (x86)\\WorkBuddyAI';
+  const expected = `${root}\\WorkBuddyAI.exe`;
+  const versioned = `${root}\\versions\\5.13.4\\WorkBuddyAI-app.exe`;
+  const rows = [
+    { ProcessId: 301, Name: 'WorkBuddyAI-app.exe', ExecutablePath: versioned },
+    { ProcessId: 302, Name: 'WorkBuddyAI-app.exe', ExecutablePath: 'D:\\Other\\WorkBuddyAI\\versions\\5.13.4\\WorkBuddyAI-app.exe' },
+    { ProcessId: 303, Name: 'WorkBuddyAI-app.exe', ExecutablePath: `${root}\\versions\\5.13.4\\nested\\WorkBuddyAI-app.exe` },
+    { ProcessId: 304, Name: 'WorkBuddyAI-app.exe', ExecutablePath: `${root}\\versions\\WorkBuddyAI-app.exe` },
+    { ProcessId: 305, Name: 'WorkBuddyAI-app.exe', ExecutablePath: `${root}\\WorkBuddyAI-app.exe` },
+    { ProcessId: 306, Name: 'WorkBuddyAI.exe', ExecutablePath: expected },
+  ];
+  assert.deepEqual(
+    boundary.filterVerifiedWindowsProcesses(expected, rows, resolveWindows).map((row) => row.ProcessId),
+    [301, 306]
+  );
+  assert.deepEqual(
+    boundary.filterVerifiedWindowsProcesses(versioned, rows, resolveWindows).map((row) => row.ProcessId),
+    [301]
+  );
+  assert.deepEqual(
+    boundary.expandWorkBuddyProcessNames(['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe']),
+    ['workbuddyai.exe', 'workbuddyai-app.exe']
+  );
+  assert.deepEqual(boundary.expandWorkBuddyProcessNames(['WorkBuddy.exe']), ['workbuddy.exe', 'workbuddy-app.exe']);
+  assert.equal(boundary.sameWindowsInstallRoot(versioned, expected), true);
+  assert.equal(boundary.sameWindowsInstallRoot(versioned, 'D:\\Other\\WorkBuddyAI\\WorkBuddyAI.exe'), false);
+  assert.equal(boundary.windowsInstallRoot(versioned), root);
+});
+
 test('enterprise process aliases are accepted only in the selected install directory', () => {
   const selected = 'C:\\Company\\WorkBuddy\\workbuddy-ent.exe';
   const names = new Set(['workbuddy-ent.exe', 'workbuddyent.exe']);

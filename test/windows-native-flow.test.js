@@ -505,3 +505,23 @@ test('installer continues with a preserved lifecycle instead of blocking', () =>
   assert.match(installer, /Check: ShouldReplaceRuntime/);
   assert.match(installer, /if ResultCode = 13 then[\s\S]*PreserveExistingLifecycle := True/);
 });
+
+test('native launcher and daemon recognize versioned WorkBuddy Electron processes', () => {
+  const source = read('scripts/windows-native/main.go');
+  const daemon = read('scripts/daemon.js');
+  const launcher = read('scripts/win-launcher.js');
+
+  assert.match(source, /func workBuddyVersionedAppAliases\(names \[\]string\)/);
+  assert.match(source, /func isVersionedWorkBuddyAppPath\(recordPath, installRoot string\)/);
+  const matchStart = source.indexOf('func matchingWorkBuddyProcessesForTarget(');
+  const matchEnd = source.indexOf('\nfunc matchingWorkBuddyProcesses(', matchStart);
+  assert.ok(matchStart >= 0 && matchEnd > matchStart);
+  const matchBlock = source.slice(matchStart, matchEnd);
+  assert.match(matchBlock, /workBuddyVersionedAppAliases\(expectedNames\)/);
+  assert.match(matchBlock, /isVersionedWorkBuddyAppPath\(record\.Path, installRoot\)/);
+
+  assert.match(daemon, /expandWorkBuddyProcessNames\(/);
+  assert.match(daemon, /sameWindowsInstallRoot\(runningBin, configuredBin\)/);
+  assert.match(launcher, /expandWorkBuddyProcessNames\(/);
+  assert.match(launcher, /sameWindowsInstallRoot\(runningBin, envBin\)/);
+});

@@ -7,7 +7,7 @@
 
 ## 版本号（不可协商）
 
-- 版本号以官方 tag 口径为准并独立递增：当前 `1.2.24`，接在官方最后公开 tag
+- 版本号以官方 tag 口径为准并独立递增：当前 `1.2.25`，接在官方最后公开 tag
   `1.2.23` 之后。`DAEMON_BASE_WORKDADDY_VERSION` 保持 `1.2.23` 仅作参考。
 - 发版前确认**两者一致**：
   1. 产物文件名（`WorkDaddy-Setup-<V>.exe` / `WorkDaddy-Portable-<V>.zip` /

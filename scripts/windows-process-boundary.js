@@ -8,7 +8,63 @@ const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
   'workbuddyai.exe',
   'codebuddy.exe',
+  // WorkBuddy/CodeBuddy 5.12+ versioned layout: the install-root executable is
+  // only a launcher stub; the real Electron process runs as
+  // versions/<version>/<stem>-app.exe under the same install root.
+  'workbuddy-app.exe',
+  'workbuddyai-app.exe',
+  'codebuddy-app.exe',
 ]);
+
+function workBuddyVersionedAppName(name) {
+  const value = String(name || '').toLowerCase();
+  if (!/^[^\\/:*?"<>|\0]+\.exe$/.test(value)) return '';
+  const stem = value.slice(0, -4);
+  if (!stem || stem.endsWith('-app')) return '';
+  return `${stem}-app.exe`;
+}
+
+// Expands configured profile process names with their versioned Electron
+// aliases (WorkBuddyAI.exe -> WorkBuddyAI-app.exe) for process discovery.
+function expandWorkBuddyProcessNames(names) {
+  const expanded = [];
+  for (const raw of Array.from(names || [])) {
+    const name = String(raw || '').trim().toLowerCase();
+    if (!name || expanded.includes(name)) continue;
+    expanded.push(name);
+    const alias = workBuddyVersionedAppName(name);
+    if (alias && !expanded.includes(alias)) expanded.push(alias);
+  }
+  return expanded;
+}
+
+// Maps <root>\versions\<version>\<stem>-app.exe back to <root>; every other
+// executable keeps its own directory as the install root.
+function windowsInstallRoot(executable) {
+  const normalized = path.win32.normalize(String(executable || ''));
+  const name = path.win32.basename(normalized).toLowerCase();
+  if (!/-app\.exe$/.test(name)) return path.win32.dirname(normalized);
+  const appDir = path.win32.dirname(normalized);
+  const versionsDir = path.win32.dirname(appDir);
+  if (path.win32.basename(versionsDir).toLowerCase() !== 'versions') return path.win32.dirname(normalized);
+  return path.win32.dirname(versionsDir);
+}
+
+function sameWindowsInstallRoot(left, right) {
+  if (!left || !right) return false;
+  return sameWindowsPath(windowsInstallRoot(left), windowsInstallRoot(right));
+}
+
+function isVersionedWorkBuddyAppPath(executable, expectedDir, expectedStem) {
+  const name = path.win32.basename(executable).toLowerCase();
+  if (!expectedStem || name !== `${expectedStem}-app.exe`) return false;
+  const appDir = path.win32.dirname(executable);
+  const versionsDir = path.win32.dirname(appDir);
+  if (path.win32.basename(versionsDir).toLowerCase() !== 'versions') return false;
+  if (!sameWindowsPath(path.win32.dirname(versionsDir), expectedDir)) return false;
+  const version = path.win32.basename(appDir);
+  return Boolean(version) && version !== '.' && version !== '..';
+}
 
 function detectWindowsPrivilege(run = spawnSync) {
   const command = "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
@@ -181,9 +237,18 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
   const expected = resolveWindowsExecutable(expectedBinary, realpath);
   const expectedDir = path.win32.dirname(expected);
   const expectedName = path.win32.basename(expected).toLowerCase();
+  const expectedStem = expectedName.endsWith('.exe') ? expectedName.slice(0, -4) : expectedName;
+  const versionedAppName = `${expectedStem}-app.exe`;
   const allowedNames = allowedProcessNames
     ? new Set(Array.from(allowedProcessNames, (name) => String(name).toLowerCase()))
     : new Set([expectedName]);
+  // A versioned install root stub (<root>\WorkBuddyAI.exe) also owns its
+  // versions/<version>/WorkBuddyAI-app.exe Electron processes.
+  if (ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName) &&
+      ALLOWED_WORKBUDDY_PROCESS_NAMES.has(versionedAppName) &&
+      !allowedNames.has(versionedAppName)) {
+    allowedNames.add(versionedAppName);
+  }
   if (!allowedNames.has(expectedName) || Array.from(allowedNames).some((name) => !/^[^\\/:*?"<>|\0]+\.exe$/i.test(name)) ||
       (!allowedProcessNames && !ALLOWED_WORKBUDDY_PROCESS_NAMES.has(expectedName))) {
     throw new Error('Expected executable is not a WorkBuddy-family binary');
@@ -204,7 +269,11 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    const aliasName = name === versionedAppName && name !== expectedName;
+    const matches = aliasName
+      ? allowedNames.has(versionedAppName) && isVersionedWorkBuddyAppPath(executable, expectedDir, expectedStem)
+      : sameWindowsPath(path.win32.dirname(executable), expectedDir);
+    if (!matches) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -399,13 +468,16 @@ module.exports = {
   assertStandardWindowsPrivilege,
   assertVerifiedNodeProcess,
   buildNativeProcessQuery,
+  expandWorkBuddyProcessNames,
   filterVerifiedNodeProcesses,
   filterVerifiedWindowsProcesses,
   parseCimProcessResult,
   resolveWindowsExecutable,
+  sameWindowsInstallRoot,
   sameWindowsPath,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,
   selectVerifiedProcessPids,
+  windowsInstallRoot,
 };

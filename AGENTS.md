@@ -9,7 +9,7 @@ WorkDaddy 是 WorkBuddy 桌面端的本地增强层：CDP 注入控制面板 + �
 本地 daemon。运行时是纯 Node.js 与浏览器 JS，没有前端编译步骤。
 
 本仓库是 **USCZJJ 二开公开版**：基于官方最后公开版本 `1.2.23` 继续维护，
-版本号以官方 tag 口径独立递增（当前 `1.2.24`）。更新源为 GitHub Releases，
+版本号以官方 tag 口径独立递增（当前 `1.2.25`）。更新源为 GitHub Releases，
 仓库内**不包含**任何自建分发后端、容器化部署或内网 CI 配置。
 
 ## 目录地图（两块）
@@ -33,7 +33,7 @@ WorkDaddy 是 WorkBuddy 桌面端的本地增强层：CDP 注入控制面板 + �
 3. 本地 API 只绑 `127.0.0.1`；请求体与文件路径先校验。
 4. 改动进入长驻进程的代码时，递增 `DAEMON_VERSION` 与 `DAEMON_BUILD_ID`。
 5. 发版前确认：包文件名与包内 `DAEMON_VERSION` 一致，且 tag 为 `v<VERSION>`。
-6. 版本号以官方 tag 口径为准（`1.2.24` 接在官方最后公开 tag `1.2.23` 之后）；
+6. 版本号以官方 tag 口径为准（`1.2.25` 接在官方最后公开 tag `1.2.23` 之后）；
    `DAEMON_BASE_WORKDADDY_VERSION` 保持官方基线，仅作参考。
 7. 公开仓库**不得内置任何私有/内网地址**。更新源默认 GitHub Releases；
    `WORKDADDY_UPDATE_BASE_URL` 仅在用户显式设置时生效，默认不访问任何自建服务。
@@ -71,5 +71,5 @@ WorkDaddy 是 WorkBuddy 桌面端的本地增强层：CDP 注入控制面板 + �
 ```bash
 node --test test/*.test.js              # 回归测试
 node tools/verify-governance.js         # 治理红线自检
-node tools/verify-governance.js --release 1.2.24   # 附加发布版本比对
+node tools/verify-governance.js --release 1.2.25   # 附加发布版本比对
 ```
