@@ -36,12 +36,18 @@ test('AI busy detection ignores WorkDaddy controls but keeps official stop contr
   assert.equal(evaluateBusy([officialStop]), true);
 });
 
+const selectAllHelperStart = source.indexOf('async function dispatchComposerSelectAll(send) {');
+const selectAllHelperEnd = source.indexOf('async function ensureAutomationNewTask(', selectAllHelperStart);
+assert.ok(selectAllHelperStart >= 0 && selectAllHelperEnd > selectAllHelperStart);
+const sourceWithSelectAllHelper = source.slice(selectAllHelperStart, selectAllHelperEnd) + '\n' + source.slice(start, end);
+
 function harness(hasContent, failSelect = false, postClickHasContent = false, submitError = '') {
   const calls = [];
   let evaluations = 0;
   let submitted = false;
   const context = {
     cdp: { connected: true },
+    process: { platform: process.platform },
     log() {},
     waitAiIdle: async () => true,
     setTimeout: (callback) => callback(),
@@ -55,7 +61,7 @@ function harness(hasContent, failSelect = false, postClickHasContent = false, su
           : { ok: true, x: 100, y: 100 };
         return { result: { value } };
       }
-      if (failSelect && params.commands?.includes('selectAll')) throw new Error('selection failed');
+      if (failSelect && (params.commands?.includes('selectAll') || (String(params.key || '').toLowerCase() === 'a' && params.modifiers === 2))) throw new Error('selection failed');
       return {};
     },
     cdpMouseClick: async () => {
@@ -64,7 +70,7 @@ function harness(hasContent, failSelect = false, postClickHasContent = false, su
       if (submitError) throw new Error(submitError);
     },
   };
-  vm.runInNewContext(source.slice(start, end), context);
+  vm.runInNewContext(sourceWithSelectAllHelper, context);
   return { calls, send: (text) => context.sendStashToComposer({ content: { text, items: [] } }) };
 }
 
@@ -73,14 +79,21 @@ test('quick phrase rejects a click when the composer still contains text', async
   await assert.rejects(send('replacement'), /输入框仍有内容|未确认发送/);
 });
 
-test('quick phrase replaces a draft using a renderer edit command without macOS menu shortcuts', async () => {
+test('quick phrase replaces a draft with a real select-all chord on Windows', async () => {
   const { calls, send } = harness(true);
   assert.equal((await send('replacement')).sent, true);
   const inputs = calls.filter(({ method }) => method.startsWith('Input.') || method === 'submit');
-  assert.deepEqual(Array.from(inputs[0].params.commands || []), ['selectAll']);
-  assert.equal(inputs[0].params.type, 'rawKeyDown');
-  assert.equal(inputs[0].params.modifiers || 0, 0, 'must not invoke Cmd+A through native menus');
-  assert.equal(inputs[0].params.nativeVirtualKeyCode, undefined);
+  if (process.platform === 'darwin') {
+    assert.deepEqual(Array.from(inputs[0].params.commands || []), ['selectAll']);
+    assert.equal(inputs[0].params.type, 'rawKeyDown');
+  } else {
+    // Windows: commands:['selectAll'] does not select Slate drafts; use Ctrl+A.
+    assert.equal(inputs[0].params.type, 'keyDown');
+    assert.equal(inputs[0].params.modifiers, 2);
+    assert.equal(String(inputs[0].params.key).toLowerCase(), 'a');
+    assert.equal(inputs[0].params.code, 'KeyA');
+    assert.equal(inputs[0].params.commands, undefined);
+  }
   const deletion = inputs.findIndex(({ params }) => params?.key === 'Backspace' && params.type === 'keyDown');
   const insertion = inputs.findIndex(({ method }) => method === 'Input.insertText');
   assert.ok(deletion > 0 && insertion > deletion, 'select, delete, then insert');
@@ -218,7 +231,7 @@ test('after an account switch, delayed official send readiness is awaited withou
   for (const enableAfter of [1, 4]) {
     const h = delayedButtonHarness({ enableAfter });
     assert.equal((await h.send()).sent, true);
-    assert.equal(h.probes(), enableAfter);
+    assert.equal(h.probes(), enableAfter + 2, 'initial readiness plus two stable pre-click probes');
     assert.equal(h.calls.filter(m => m === 'Input.insertText').length, 1);
     assert.equal(h.calls.filter(m => m === 'submit').length, 1);
   }
@@ -245,7 +258,7 @@ test('disabled property, disabled attribute and aria-disabled all gate the offic
   for (const disabledBy of ['property', 'attribute', 'aria']) {
     const h = delayedButtonHarness({ enableAfter: 3, disabledBy, scoped: true });
     await h.send();
-    assert.deepEqual(h.probeTimes, [0, 200, 400]);
+    assert.deepEqual(h.probeTimes, [0, 200, 400, 400, 480]);
     assert.equal(h.calls.filter(m => m === 'submit').length, 1);
   }
 });
@@ -317,4 +330,118 @@ test('CodeBuddy quick phrase insertion has a non-blocking official adapter fallb
   assert.match(source, /requestInsertContentBlocks\(\{contentBlocks:\[\],clearFirst:true\}\)/);
   assert.match(source, /requestInsertContentBlocks\(\{contentBlocks:\[\{type:'text',text:/);
   assert.match(source, /fire-and-forget/);
+});
+
+function preClickHarness({ initial, settled }) {
+  const calls = [];
+  let evaluations = 0, sendProbes = 0, submitted = false, clock = 0;
+  let submitPoint = null;
+  const context = {
+    cdp: { connected: true },
+    process: { platform: process.platform },
+    log() {},
+    waitAiIdle: async () => true,
+    Date: { now: () => clock },
+    setTimeout: (callback, ms = 0) => { clock += ms; callback(); },
+    cdpSend: async (method, params) => {
+      calls.push(method);
+      if (method !== 'Runtime.evaluate') return {};
+      evaluations++;
+      if (evaluations === 1) return { result: { value: { ok: true } } };
+      if (evaluations === 2) return { result: { value: { ok: true, hasContent: false } } };
+      if (params.expression.includes('composer-after-submit')) {
+        return { result: { value: { ok: true, hasContent: !submitted } } };
+      }
+      sendProbes++;
+      const probeIndex = Math.max(0, sendProbes - 2);
+      const next = Array.isArray(settled) ? settled[Math.min(probeIndex, settled.length - 1)] : settled;
+      return { result: { value: sendProbes === 1 ? initial : next } };
+    },
+    cdpMouseClick: async (_source, x, y) => { submitted = true; submitPoint = { x, y }; calls.push('submit'); },
+  };
+  vm.runInNewContext(source.slice(start, end), context);
+  return {
+    calls,
+    submitPoint: () => submitPoint,
+    send: () => context.sendStashToComposer({ requireEmpty: true, content: { text: '1+1=', items: [] }, guard: async () => {} }),
+  };
+}
+
+test('pre-click guard layout shift uses fresh hit-tested send coordinates', async () => {
+  const h = preClickHarness({
+    initial: { ok: true, x: 100, y: 100, selector: 'official-send-button', hitOk: true },
+    settled: { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: true },
+  });
+  assert.equal((await h.send()).sent, true);
+  assert.deepEqual(h.submitPoint(), { x: 100, y: 160 }, 'must click the moved button, not stale coordinates');
+  assert.equal(h.calls.filter(method => method === 'Input.insertText').length, 1);
+  assert.equal(h.calls.filter(method => method === 'submit').length, 1);
+});
+
+test('a send button covered after the guard aborts without clicking or retyping', async () => {
+  const h = preClickHarness({
+    initial: { ok: true, x: 100, y: 100, selector: 'official-send-button', hitOk: true },
+    settled: { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: false, hit: { tag: 'DIV', cls: 'cr-model-selector__popover-backdrop' } },
+  });
+  await assert.rejects(h.send(), /点击前发送按钮位置未确认.*covered by DIV/);
+  assert.equal(h.submitPoint(), null);
+  assert.equal(h.calls.filter(method => method === 'Input.insertText').length, 1);
+});
+
+test('a send button under the WorkBuddy startup skeleton is awaited past the normal guard deadline', async () => {
+  const loading = { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: false, loading: true,
+    hit: { tag: 'DIV', cls: 'sk-content' } };
+  const ready = { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: true, loading: false };
+  // 40 polls at 80ms = 3.2s of skeleton, longer than the previous 2s abort.
+  const h = preClickHarness({
+    initial: { ok: true, x: 100, y: 100, selector: 'official-send-button', hitOk: true },
+    settled: [...Array(40).fill(loading), ready],
+  });
+  assert.equal((await h.send()).sent, true);
+  assert.deepEqual(h.submitPoint(), { x: 100, y: 160 });
+  assert.equal(h.calls.filter(method => method === 'Input.insertText').length, 1);
+  assert.equal(h.calls.filter(method => method === 'submit').length, 1);
+});
+
+test('a persistent loading skeleton is still rejected after the extended deadline', async () => {
+  const loading = { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: false, loading: true,
+    hit: { tag: 'DIV', cls: 'sk-content' } };
+  const h = preClickHarness({
+    initial: { ok: true, x: 100, y: 100, selector: 'official-send-button', hitOk: true },
+    settled: loading,
+  });
+  await assert.rejects(h.send(), /点击前发送按钮位置未确认（页面仍在加载：covered by DIV sk-content；加载遮罩当前可见=是；命中元素祖先=无），未发送/);
+  assert.equal(h.submitPoint(), null);
+});
+
+test('a blocker that outlives the loading overlay is reported as still-covered, with the hit ancestor chain', async () => {
+  const loading = { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: false, loading: true,
+    hit: { tag: 'DIV', cls: 'sk-content' } };
+  const covered = { ok: true, x: 100, y: 160, selector: 'official-send-button', hitOk: false, loading: false,
+    hit: { tag: 'DIV', cls: '', id: 'wbs-toast-root', anc: 'BODY#root<DIV.wbs-root' } };
+  const h = preClickHarness({
+    initial: { ok: true, x: 100, y: 100, selector: 'official-send-button', hitOk: true },
+    settled: [loading, covered],
+  });
+  await assert.rejects(h.send(), /点击前发送按钮位置未确认（加载遮罩已消失但仍被遮挡：covered by DIV #wbs-toast-root；加载遮罩当前可见=否；命中元素祖先=BODY#root<DIV\.wbs-root），未发送/);
+  assert.equal(h.submitPoint(), null);
+});
+
+test('a stale WorkBuddy startup splash is dismissed before send coordinates are hit-tested', () => {
+  const fn = source.slice(start, end);
+  assert.match(fn, /function dismissStaleStartupSplash\(\) \{/);
+  assert.match(fn, /window\.__removeSkeleton\(\{ animate: false \}\)/);
+  assert.match(fn, /if \(loadingOverlay\(\)\) dismissStaleStartupSplash\(\);\s*official\.scrollIntoView/);
+  assert.match(fn, /if \(loadingOverlay\(\)\) dismissStaleStartupSplash\(\);\s*btn\.scrollIntoView/);
+});
+
+test('new-task setup dismisses the stale startup splash before clearing the composer', () => {
+  const ensureStart = source.indexOf('async function ensureAutomationNewTask(');
+  const ensureEnd = source.indexOf('\nlet automationAgentCreating', ensureStart);
+  assert.ok(ensureStart >= 0 && ensureEnd > ensureStart);
+  const fn = source.slice(ensureStart, ensureEnd);
+  const clearAt = fn.indexOf('dispatchComposerSelectAll');
+  const dismissAt = fn.indexOf('__removeSkeleton');
+  assert.ok(clearAt > 0 && dismissAt > 0 && dismissAt < clearAt,
+    'the splash must be cleared before keyboard focus/select-all starts');
 });

@@ -10,9 +10,17 @@ function normalizeAutomationModelId(value) {
 // Runs in WorkBuddy's renderer through CDP. The option's own onSelect is the
 // complete WorkBuddy path; its DOM onClick wrapper and sessionStore setter are not.
 async function selectAutomationModel({ model, conversationId, accountUid }) {
-  const trigger = Array.from(document.querySelectorAll('button.cr-model-selector__trigger'))
-    .find((element) => { const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.height > 0; });
-  if (!trigger) throw new Error('当前输入框没有模型选择器');
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // 切号/冷启动后的新页面会先渲染输入框与发送按钮，模型列表和模型选择器
+  // 可能晚几秒才挂载（2026-12-16 实证：切号后启动期 ServiceProxy 耗时 3.9-4.9s）。
+  // 在选择器出现前轮询等待（最多 20 秒），不要把仍在初始化的页面误判成没有模型选择器。
+  let trigger = null;
+  for (let attempt = 0; attempt < 200 && !trigger; attempt++) {
+    if (attempt) await sleep(100);
+    trigger = Array.from(document.querySelectorAll('button.cr-model-selector__trigger'))
+      .find((element) => { const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.height > 0; }) || null;
+  }
+  if (!trigger) throw new Error('当前输入框没有模型选择器（等待 20 秒后仍未出现）');
 
   let controller = null;
   let storageKey = null;
@@ -32,7 +40,6 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
     previousRaw = window.localStorage.getItem(storageKey);
   }
 
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const openMenu = async () => {
     if (!document.querySelector('.cr-model-selector__popover')) trigger.click();
     for (let attempt = 0; attempt < 40; attempt++) {
@@ -99,7 +106,14 @@ async function selectAutomationModel({ model, conversationId, accountUid }) {
     }
     throw error;
   } finally {
-    if (document.querySelector('.cr-model-selector__popover')) trigger.click();
+    if (document.querySelector('.cr-model-selector__popover')) {
+      trigger.click();
+      // Wait for the closing popover/backdrop to unmount before the next
+      // composer action; a lingering popover can cover the send button.
+      for (let attempt = 0; attempt < 25 && document.querySelector('.cr-model-selector__popover'); attempt++) {
+        await sleep(40);
+      }
+    }
   }
 }
 

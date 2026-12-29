@@ -1251,3 +1251,82 @@ test('#511 a title update reaches a clean third account through the planner', as
   await h.ctx.copySessionRecord(plan[0], 'two', { auto: true, lineageId: h.lineage });
   assert.equal(h.rows.get('c').custom_title, 'new name');
 });
+
+function transientCopyHarness({ copySessionRecord, plan = [{ id: 'busy-source', lineageId: 'lineage-busy' }], logs = [] }) {
+  const delays = [];
+  const ctx = {
+    syncSessionPins: async () => {}, codeBuddyFiles: null, assertSessionAccountIdentity, sanitizeSessionCopyError,
+    crypto, PROFILE: { dataRoot: 'fixture-root' }, autoCopyJobs: new Map(), autoCopyQueue: [], Date,
+    yieldAutoCopyToRenderer: async () => {},
+    buildAutoCopyPlan: async () => plan,
+    copySessionRecord,
+    getAutoCopyMapping: () => null,
+    getAutoCopySession: () => ({ lineageId: 'lineage-busy' }),
+    log: message => logs.push(String(message)),
+    runAutoCopyQueue() {}, pruneAutoCopyJobs() {},
+    setTimeout: (fn, ms) => {
+      if (ms < 60000) { delays.push(ms); fn(); return 0; }
+      return { unref() {} };
+    },
+  };
+  const start = source.indexOf('function startAutoCopyJob(');
+  vm.runInNewContext(source.slice(start, source.indexOf('function activeAutoCopyJob(', start)), ctx);
+  return { ctx, delays };
+}
+
+test('non-active session copy retries transient file changes before succeeding', async () => {
+  let attempts = 0; const logs = [];
+  const h = transientCopyHarness({
+    logs,
+    copySessionRecord: async () => {
+      attempts++;
+      if (attempts <= 2) throw Error('会话文件正在变化，请稍后重试');
+      return { status: 'copied', sourceId: 'busy-source', targetId: 'busy-target', sourceBytes: 1, copiedBytes: 1, totalBytes: 1 };
+    },
+  });
+  const job = h.ctx.startAutoCopyJob('source', 'target', []);
+  await h.ctx.autoCopyQueue[0].run();
+  assert.equal(attempts, 3);
+  assert.deepEqual(h.delays, [350, 700]);
+  assert.equal(job.failed, 0);
+  assert.equal(job.copied, 1);
+  assert.equal(job.status, 'done');
+  assert.equal(job.details[0].status, 'copied');
+  assert.ok(logs.some(line => line.includes('会话 busy-source 复制失败（会话文件正在变化，请稍后重试），350ms 后重试 attempt=1')));
+});
+
+test('non-active session copy gives up after transient file-change retries are exhausted', async () => {
+  let attempts = 0; const logs = [];
+  const h = transientCopyHarness({
+    logs,
+    copySessionRecord: async () => {
+      attempts++;
+      throw Error('会话文件正在变化，请稍后重试');
+    },
+  });
+  const job = h.ctx.startAutoCopyJob('source', 'target', []);
+  await h.ctx.autoCopyQueue[0].run();
+  assert.equal(attempts, 6);
+  assert.deepEqual(h.delays, [350, 700, 1200, 2000, 3000]);
+  assert.equal(job.failed, 1);
+  assert.equal(job.status, 'partial');
+  assert.equal(job.details[0].status, 'failed');
+  assert.equal(job.details[0].error, '会话文件正在变化，请稍后重试');
+});
+
+test('non-active session copy does not retry unrelated errors', async () => {
+  let attempts = 0; const logs = [];
+  const h = transientCopyHarness({
+    logs,
+    copySessionRecord: async () => {
+      attempts++;
+      throw Error('源会话已变化，请重试');
+    },
+  });
+  const job = h.ctx.startAutoCopyJob('source', 'target', []);
+  await h.ctx.autoCopyQueue[0].run();
+  assert.equal(attempts, 1);
+  assert.deepEqual(h.delays, []);
+  assert.equal(job.failed, 1);
+  assert.equal(job.details[0].status, 'failed');
+});

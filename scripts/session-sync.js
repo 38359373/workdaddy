@@ -971,6 +971,22 @@ async function existingHashAsync(file) {
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
+async function copySnapshotFileAsync(sourcePath, dest) {
+  try {
+    await fs.promises.copyFile(sourcePath, dest, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') {
+      // WorkBuddy 写会话时会生成瞬时临时文件（如 commit.json.pending，写完立即
+      // 改名），它可能在快照枚举之后、复制之前消失。这类竞态按“文件正在变化”
+      // 交给上层重新快照重试，而不是当作不可重试的硬失败。
+      let missing = false;
+      try { await fs.promises.access(sourcePath); } catch (accessError) { missing = !!(accessError && accessError.code === 'ENOENT'); }
+      if (missing) throw Error('会话文件正在变化，请稍后重试');
+    }
+    throw error;
+  }
+}
+
 async function applySnapshotAsync(source, target, options) {
   const { backupRoot, commit = async () => {}, guard = async () => {}, missingOnly = false,
     onProgress = () => {} } = options;
@@ -1003,7 +1019,7 @@ async function applySnapshotAsync(source, target, options) {
   for (const [key, file] of backupEntries) {
     const filePath = await safePathAsync(backup, 'files/' + key);
     await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    await fs.promises.copyFile(file.sourcePath, filePath, fs.constants.COPYFILE_EXCL);
+    await copySnapshotFileAsync(file.sourcePath, filePath);
     await fs.promises.chmod(filePath, 0o600);
     if ((await hashFileAsync(filePath)).hash !== file.hash) throw Error('会话备份校验失败');
   }
@@ -1049,7 +1065,7 @@ async function applySnapshotAsync(source, target, options) {
             fs.createWriteStream(staged, { mode: change.mode || 0o600, flags: 'wx' })
           );
           else if (change.bytes) await fs.promises.writeFile(staged, change.bytes, { mode: change.mode || 0o600, flag: 'wx' });
-          else await fs.promises.copyFile(change.sourceFile.sourcePath, staged, fs.constants.COPYFILE_EXCL);
+          else await copySnapshotFileAsync(change.sourceFile.sourcePath, staged);
           if ((await hashFileAsync(staged)).hash !== change.hash) throw Error('会话文件校验失败');
           await fs.promises.chmod(staged, change.mode || 0o600);
           await fs.promises.utimes(staged, new Date(change.mtimeMs), new Date(change.mtimeMs));

@@ -3709,7 +3709,8 @@ async function automationDomAction(op, locator, detail) {
   if (op === 'dom.clear') {
     // Chromium editing commands support input, textarea and rich contenteditable,
     // without synthesizing macOS menu shortcuts (the historical About-window bug).
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'a', commands: ['selectAll'] });
+    // On Windows the commands path fails to select Slate drafts, so use Ctrl+A.
+    await dispatchComposerSelectAll(cdpSend);
     assertActive();
     await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace' });
     await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace' });
@@ -8336,6 +8337,17 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     // period after account navigation. Give that one requested session a
     // bounded backoff retry window; ordinary sessions remain fail-fast.
     const activeSessionRetryDelays = [350, 700, 1200];
+    // A session file that is mid-write can trip the snapshot stability guard
+    // once (for example a background conversation still being appended after
+    // an account switch). Retry those transient races for every session before
+    // reporting a failed sync; other errors remain fail-fast.
+    const transientFileChangeRetryDelays = [350, 700, 1200, 2000, 3000];
+    // 源/目标会话在发布过程中被并发写入时抛出的也是瞬时竞态，同样重试。
+    const transientSessionSyncMessages = new Set([
+      '会话文件正在变化，请稍后重试',
+      '源会话正在变化，已停止同步',
+      '目标会话正在变化，已停止同步',
+    ]);
     let nextIndex = 0;
     const recoverOpenSessionTarget = (src) => {
       if (!job.openSessionId || String(src && src.id || '') !== job.openSessionId || job.openSessionTargetId) return;
@@ -8377,6 +8389,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
           const activeSession = job.openSessionId && String(src.id || '') === job.openSessionId;
           let result;
           let copyAttempt = 0;
+          let transientAttempt = 0;
           for (;;) {
             try {
               result = await copySessionRecord(src, targetUid, {
@@ -8389,10 +8402,20 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               });
               break;
             } catch (error) {
-              if (!activeSession || copyAttempt >= activeSessionRetryDelays.length) throw error;
-              const retryDelay = activeSessionRetryDelays[copyAttempt];
-              copyAttempt++;
-              log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              const message = String(error && error.message || error);
+              const transientFileChange = transientSessionSyncMessages.has(message);
+              const retryDelays = transientFileChange
+                ? transientFileChangeRetryDelays
+                : (activeSession ? activeSessionRetryDelays : null);
+              const retryIndex = transientFileChange ? transientAttempt : copyAttempt;
+              if (!retryDelays || retryIndex >= retryDelays.length) throw error;
+              const retryDelay = retryDelays[retryIndex];
+              if (transientFileChange) transientAttempt++; else copyAttempt++;
+              if (transientFileChange) {
+                log(`[sessions-auto-copy] 会话 ${src.id} 复制失败（${message}），${retryDelay}ms 后重试 attempt=${retryIndex + 1}${activeSession ? '（当前会话）' : ''}`);
+              } else {
+                log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              }
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
               await yieldAutoCopyToRenderer();
             }
@@ -9617,6 +9640,24 @@ async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
   throw new Error('未在侧栏找到工作区 ' + describe + (lastNames ? '（当前可见：' + lastNames + '）' : '（侧栏未暴露工作区分组）'));
 }
 
+// Chromium's editing command (commands:['selectAll']) does NOT select the
+// whole draft inside WorkBuddy's Slate composer on Windows: Backspace then
+// deletes only one character, leaving e.g. "1+1" behind and blocking
+// session.create with 「新建任务输入框尚未清空」. Send a real select-all chord
+// instead (Ctrl+A on Windows/Linux, Cmd+A on macOS) so Slate receives the
+// trusted key events and selects the full draft.
+async function dispatchComposerSelectAll(send) {
+  const dispatch = send || cdpSend;
+  if (process.platform === 'darwin') {
+    await dispatch('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
+    await dispatch('Input.dispatchKeyEvent', { type: 'keyUp' });
+    return;
+  }
+  const modifiers = 2; // Ctrl on Windows/Linux
+  await dispatch('Input.dispatchKeyEvent', { type: 'keyDown', modifiers, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 });
+  await dispatch('Input.dispatchKeyEvent', { type: 'keyUp', modifiers, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65 });
+}
+
 async function ensureAutomationNewTask(options = {}) {
   if (!cdp.connected) throw new Error('CDP 未连接');
   // 指定工作目录（cwd / 工作区名）时，先走侧栏工作区自己的「新建任务」入口，
@@ -9678,6 +9719,16 @@ async function ensureAutomationNewTask(options = {}) {
   if (options.guard) await options.guard();
   if ((!surface || !surface.newTaskReady) && !clicked) throw workspaceError || new Error('未找到 WorkBuddy 的新建任务入口');
   if (!settled) throw workspaceError || new Error('新建任务页面未准备完成，拒绝发送到当前会话');
+  // The new-task page is mounted. After an account-switch reload WorkBuddy's
+  // startup splash (#skeleton-root / #sk-overlay) can stay visible forever when
+  // its one-shot `startup:connected` notice was missed; clear it before focusing
+  // or clearing the composer, otherwise focus/hit-testing stays blocked.
+  try {
+    await cdpSend('Runtime.evaluate', {
+      expression: `(function(){try{var root=document.getElementById('skeleton-root'),overlay=document.getElementById('sk-overlay');if(!root&&!overlay)return false;if(typeof window.__removeSkeleton==='function'){window.__removeSkeleton({animate:false});return true;}if(overlay)overlay.style.display='none';if(root){root.style.display='none';if(root.parentNode)root.parentNode.removeChild(root);}return true;}catch(_){return false;}})()`,
+      returnByValue: true,
+    });
+  } catch (_) {}
   // 指定了工作目录时，落草稿之前再核一次绑定：中途任何导航（含用户手动点击）都可能把
   // 新建任务页切到别的工作区，此时宁可失败也不能把消息发进错误的目录。
   if (wantsWorkspace) {
@@ -9703,17 +9754,23 @@ async function ensureAutomationNewTask(options = {}) {
   // The renderer helper already verified the saved draft. These
   // commands go to the editor directly, avoiding native macOS menu shortcuts.
   if (surface.composerText) {
-    await cdpSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp' });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+    // Retry the select-all + Backspace chord until the draft is gone or 3s pass.
     const clearDeadline = Date.now() + 3000;
-    do {
-      await sleep(100);
-      if (options.guard) await options.guard();
-      surface = await readAutomationAgentSurface(false);
+    for (;;) {
+      await dispatchComposerSelectAll(cdpSend);
+      await sleep(120);
+      await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+      await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
+      const pollUntil = Math.min(clearDeadline, Date.now() + 700);
+      do {
+        await sleep(100);
+        if (options.guard) await options.guard();
+        surface = await readAutomationAgentSurface(false);
+        if (surface && surface.newTaskReady && !surface.composerText) break;
+      } while (Date.now() < pollUntil);
       if (surface && surface.newTaskReady && !surface.composerText) break;
-    } while (Date.now() < clearDeadline);
+      if (Date.now() >= clearDeadline) break;
+    }
   }
   if (!surface || surface.composerText) surface = await readAutomationAgentSurface(false);
   if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
@@ -11637,9 +11694,8 @@ async function sendStashToComposer(record) {
   }
   if (!nativeTextInserted && clrV.hasContent) {
     // 直接执行 renderer 编辑命令，不经过 macOS 原生菜单快捷键。
-    // 旧 Cmd+A 把 Windows 的 65 当作 macOS 原生键码，会误弹“关于 WorkBuddy”并阻塞 CDP。
-    await guardedSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
-    await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp' });
+    // Windows 上 commands:['selectAll'] 不能全选 Slate 草稿，改用真实 Ctrl+A。
+    await dispatchComposerSelectAll(guardedSend);
     await new Promise((r) => setTimeout(r, 120));
     await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
     await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
@@ -11767,6 +11823,78 @@ async function sendStashToComposer(record) {
         var r = button.getBoundingClientRect(), s = getComputedStyle(button);
         return r.width >= 16 && r.height >= 16 && r.bottom > 0 && s.display !== 'none' && s.visibility !== 'hidden';
       }
+      // WorkBuddy's startup splash (#skeleton-root / .sk-content) can stay on
+      // top of an already-mounted composer for seconds after an account switch.
+      function loadingOverlay() {
+        if (typeof document.getElementById !== 'function') return false;
+        var root = document.getElementById('skeleton-root');
+        if (!root) return false;
+        var style = getComputedStyle(root);
+        return style.display !== 'none' && style.visibility !== 'hidden';
+      }
+      // After an account switch WorkDaddy reloads the renderer by URL. WorkBuddy's
+      // main process only broadcasts startup:connected once, so a late preload
+      // timeout can leave its startup splash (#skeleton-root > #sk-overlay) on
+      // screen forever while the real app is already mounted and interactive.
+      // Dismiss that stale splash only after the composer & send button exist.
+      function dismissStaleStartupSplash() {
+        try {
+          var root = document.getElementById('skeleton-root');
+          var overlay = document.getElementById('sk-overlay');
+          if (!root && !overlay) return false;
+          if (typeof window.__removeSkeleton === 'function') {
+            window.__removeSkeleton({ animate: false });
+            return true;
+          }
+          if (overlay) overlay.style.display = 'none';
+          if (root) {
+            root.style.display = 'none';
+            if (root.parentNode) root.parentNode.removeChild(root);
+          }
+          return true;
+        } catch (_) { return false; }
+      }
+      // A button can be visible and enabled while a closing model popover,
+      // check-in card refresh or async workspace load still covers/shifts it.
+      // Report the real hit target so the clicker never relies on stale coords.
+      function hitInfo(button, x, y) {
+        if (typeof document.elementFromPoint !== 'function') return { hitOk: true, hit: null, loading: loadingOverlay() };
+        var hit = null;
+        try { hit = document.elementFromPoint(x, y); } catch (_) {}
+        var hitOk = !!hit && (hit === button || (button.contains && button.contains(hit)));
+        if (!hitOk && hit && hit.closest && hit.closest('.wb-slot--pc-feature-intro')) {
+          // WorkBuddy's pc feature-intro portal (server-pushed onboarding HTML) is
+          // mounted under document.body per account and can cover the send button
+          // indefinitely after an account switch. Hide only the blocking slot.
+          try {
+            var introSlot = hit.closest('.wb-slot--pc-feature-intro');
+            if (introSlot) {
+              introSlot.style.display = 'none';
+              introSlot.style.pointerEvents = 'none';
+            }
+            hit = document.elementFromPoint(x, y);
+          } catch (_) {}
+          hitOk = !!hit && (hit === button || (button.contains && button.contains(hit)));
+        }
+        return {
+          hitOk: hitOk,
+          loading: loadingOverlay() || !!(hit && hit.closest && hit.closest('#skeleton-root')),
+          hit: hit ? {
+            tag: hit.tagName || '',
+            cls: typeof hit.className === 'string' ? hit.className.slice(0, 120) : '',
+            aria: (hit.getAttribute && hit.getAttribute('aria-label')) || '',
+            id: hit.id || '',
+            anc: (function () {
+              var parts = [], node = hit.parentElement, n = 0;
+              while (node && n < 4) {
+                parts.push(node.tagName + (node.id ? '#' + node.id : '') + (typeof node.className === 'string' && node.className ? '.' + node.className.trim().split(/\\s+/).slice(0, 2).join('.') : ''));
+                node = node.parentElement; n++;
+              }
+              return parts.join('<');
+            })()
+          } : null
+        };
+      }
       // Native CodeBuddy has square, unlabelled IconButtons. Its submit
       // callback prepares/flushed Slate content; resolve that exact control.
       if (document.querySelector('#codebuddy-agents-container')) {
@@ -11800,9 +11928,12 @@ async function sendStashToComposer(record) {
           // A disabled official button is still the correct target. Account/model
           // startup may enable it later; never fall through to another control.
           if (od || os.pointerEvents === 'none') return { ok: false, retryable: true, error: '发送按钮禁用（输入内容未被识别）' };
+          if (loadingOverlay()) dismissStaleStartupSplash();
           official.scrollIntoView({ block: 'center', inline: 'center' });
           or = official.getBoundingClientRect();
-          return { ok: true, x: or.x + or.width / 2, y: or.y + or.height / 2, selector: 'official-send-button' };
+          var ox = or.x + or.width / 2, oy = or.y + or.height / 2;
+          var oh = hitInfo(official, ox, oy);
+          return { ok: true, x: ox, y: oy, selector: 'official-send-button', hitOk: oh.hitOk, loading: oh.loading, hit: oh.hit };
         }
       }
       // The modern toolbar may still be mounting. Keep waiting within this
@@ -11843,9 +11974,12 @@ async function sendStashToComposer(record) {
       var btn = matches[matches.length - 1];
       var dis = btn.disabled === true || (btn.hasAttribute && btn.hasAttribute('disabled'));
       if (dis) return { ok: false, retryable: true, error: '发送按钮禁用（输入内容未被识别）' };
+      if (loadingOverlay()) dismissStaleStartupSplash();
       btn.scrollIntoView({ block: 'center', inline: 'center' });
       var b = btn.getBoundingClientRect();
-      return { ok: true, x: b.x + b.width / 2, y: b.y + b.height / 2 };
+      var bx = b.x + b.width / 2, by = b.y + b.height / 2;
+      var bh = hitInfo(btn, bx, by);
+      return { ok: true, x: bx, y: by, hitOk: bh.hitOk, loading: bh.loading, hit: bh.hit };
     } catch (e) { return { ok: false, error: String(e) }; }
   })()`;
   // Only retry the readiness probe, never typing or submitting: after a switch
@@ -11862,8 +11996,57 @@ async function sendStashToComposer(record) {
   if (Date.now() >= sendDeadline) throw new Error('等待发送按钮可点击超时（5 秒），未发送');
   if (!sv || !sv.ok) throw new Error((sv && sv.error) || '未找到发送按钮');
   if (record.guard) await record.guard();
+  let clickTarget = sv;
+  if (sv.selector !== 'codebuddy-official-send-button') {
+    // Guards read sessions and confirm the selected model; meanwhile async UI
+    // (closing model popover, check-in card removal, workspace load) can move
+    // or cover the send button. Resolve fresh coordinates after the guard and
+    // require two identical, hit-testable probes right before clicking.
+    const resolveDeadline = Date.now() + 2000;
+    // WorkBuddy's startup splash (#skeleton-root) can cover the freshly rendered
+    // composer for tens of seconds after an account switch (its own failsafe is
+    // 10s; measured cold startups take 20-45s while skills/workspaces hydrate).
+    // 2026-12-24: a 20s cap was exhausted on 3 of 4 accounts; keep polling up to
+    // 60s while the overlay is up so slow startups are not reported as failures.
+    const loadingDeadline = Date.now() + 60000;
+    let previous = null;
+    let last = null;
+    let sawLoading = false;
+    clickTarget = null;
+    for (;;) {
+      if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
+      const fresh = await guardedSend('Runtime.evaluate', { expression: sendExpr, returnByValue: true });
+      last = fresh && fresh.result && fresh.result.value;
+      if (last && last.loading) sawLoading = true;
+      const deadline = sawLoading ? loadingDeadline : resolveDeadline;
+      if (last && last.ok && last.selector !== 'codebuddy-official-send-button' && last.hitOk !== false) {
+        if (previous && previous.selector === last.selector &&
+            Math.abs(previous.x - last.x) < 0.5 && Math.abs(previous.y - last.y) < 0.5) {
+          clickTarget = last;
+          break;
+        }
+        previous = { x: last.x, y: last.y, selector: last.selector };
+        if (Date.now() >= deadline) { clickTarget = last; break; }
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        continue;
+      }
+      previous = null;
+      if (Date.now() >= deadline) {
+        const hit = last && last.hit;
+        const blocked = last && hit && last.hitOk === false
+          ? (last.loading ? '页面仍在加载：' : (sawLoading ? '加载遮罩已消失但仍被遮挡：' : '')) + 'covered by '
+            + [hit.tag, hit.cls, hit.aria, hit.id ? '#' + hit.id : ''].filter(Boolean).join(' ')
+          : ((last && last.error) || '发送按钮不可用');
+        const where = last && hit
+          ? '；加载遮罩当前可见=' + (last.loading ? '是' : '否') + '；命中元素祖先=' + (hit.anc || '无')
+          : '';
+        throw new Error('点击前发送按钮位置未确认（' + blocked + where + '），未发送');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+  }
   if (record.beforeSubmit) await record.beforeSubmit();
-  if (sv.selector === 'codebuddy-official-send-button') {
+  if (clickTarget.selector === 'codebuddy-official-send-button') {
     // CodeBuddy's official onClick prepares and flushes Slate itself and does
     // not inspect isTrusted. Dispatch on that control once: CDP mouse ACKs can
     // stall after the phrase popup closes, and toolbar positions can also move.
@@ -11884,7 +12067,7 @@ async function sendStashToComposer(record) {
     if (!value || !value.ok) throw new Error((value && value.error) || 'CodeBuddy 未确认点击发送');
   } else {
     try {
-      await cdpMouseClick('automation:sendPhrase', sv.x, sv.y, { textLen: text.length, button: sv });
+      await cdpMouseClick('automation:sendPhrase', clickTarget.x, clickTarget.y, { textLen: text.length, button: clickTarget });
     } catch (error) {
       // The official send handler can navigate/rebuild the renderer immediately
       // after the click. CDP then reports that the Promise or old execution
